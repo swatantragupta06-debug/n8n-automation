@@ -1,6 +1,7 @@
-import { computed, type Ref } from 'vue';
+import { computed, ref, watch, type Ref } from 'vue';
 
 import type { INodeUi } from '@/Interface';
+import type { ICredentialDataDecryptedObject } from 'n8n-workflow';
 import type { NodeSetupState } from '../setupPanel.types';
 
 import { useWorkflowsStore } from '@/app/stores/workflows.store';
@@ -27,6 +28,8 @@ export const useWorkflowSetupState = (nodes?: Ref<INodeUi[]>) => {
 	const workflowState = injectWorkflowState();
 	const toast = useToast();
 	const i18n = useI18n();
+
+	const isInitialTestInProgress = ref(false);
 
 	const sourceNodes = computed(() => nodes?.value ?? workflowsStore.allNodes);
 
@@ -94,6 +97,7 @@ export const useWorkflowSetupState = (nodes?: Ref<INodeUi[]>) => {
 				credentialTypeToNodeNames.value,
 				isTrigger,
 				hasTriggerExecutedSuccessfully(node.name),
+				(id) => !credentialsStore.isCredentialTestPassed(id),
 			),
 		),
 	);
@@ -117,6 +121,84 @@ export const useWorkflowSetupState = (nodes?: Ref<INodeUi[]>) => {
 		);
 	});
 
+	// Plain Set (not reactive) used only as a guard against duplicate in-flight requests
+	const credentialsBeingTested = new Set<string>();
+
+	/**
+	 * Tests a saved credential in the background and writes the result to the credentials store.
+	 * Fetches the credential's redacted data first so the backend can unredact and test.
+	 */
+	async function testCredentialInBackground(
+		credentialId: string,
+		credentialName: string,
+		credentialType: string,
+	) {
+		if (credentialsBeingTested.has(credentialId)) return;
+		credentialsBeingTested.add(credentialId);
+		try {
+			const credentialResponse = await credentialsStore.getCredentialData({ id: credentialId });
+			if (!credentialResponse?.data || typeof credentialResponse.data === 'string') {
+				credentialsStore.markCredentialTestFailed(credentialId);
+				return;
+			}
+
+			const { ownedBy, sharedWithProjects, ...data } = credentialResponse.data;
+			const result = await credentialsStore.testCredential({
+				id: credentialId,
+				name: credentialName,
+				type: credentialType,
+				data: data as ICredentialDataDecryptedObject,
+			});
+			if (result.status === 'OK') {
+				credentialsStore.markCredentialTestPassed(credentialId);
+			} else {
+				credentialsStore.markCredentialTestFailed(credentialId);
+			}
+		} catch {
+			credentialsStore.markCredentialTestFailed(credentialId);
+		} finally {
+			credentialsBeingTested.delete(credentialId);
+		}
+	}
+
+	/**
+	 * Auto-test all pre-existing selected credentials on initial load.
+	 * Runs once when nodes become available so checkmarks reflect actual validity.
+	 * Deduplicates by credential ID so shared credentials are only tested once.
+	 */
+	let initialTestDone = false;
+	watch(
+		nodesRequiringSetup,
+		(entries) => {
+			if (initialTestDone || entries.length === 0) return;
+			initialTestDone = true;
+
+			const seen = new Set<string>();
+			const promises: Promise<void>[] = [];
+			for (const { node, credentialTypes } of entries) {
+				for (const credType of credentialTypes) {
+					const credValue = node.credentials?.[credType];
+					const selectedId = typeof credValue === 'string' ? undefined : credValue?.id;
+					if (!selectedId || seen.has(selectedId)) continue;
+					seen.add(selectedId);
+
+					const cred = credentialsStore.getCredentialById(selectedId);
+					if (!cred) continue;
+
+					promises.push(testCredentialInBackground(selectedId, cred.name, credType));
+				}
+			}
+
+			if (promises.length > 0) {
+				isInitialTestInProgress.value = true;
+				void Promise.all(promises).then(() => {
+					isInitialTestInProgress.value = false;
+				});
+			}
+		},
+		{ immediate: true },
+	);
+
 	/**
 	 * Sets a credential for a node and auto-assigns it to other nodes in setup panel that need it.
 	 * @param nodeName
@@ -132,6 +214,8 @@ export const useWorkflowSetupState = (nodes?: Ref<INodeUi[]>) => {
 		if (!node) return;
 
 		const credentialDetails = { id: credentialId, name: credential.name };
+
+		void testCredentialInBackground(credentialId, credential.name, credentialType);
 
 		workflowState.updateNodeProperties({
 			name: nodeName,
@@ -203,6 +287,7 @@ export const useWorkflowSetupState = (nodes?: Ref<INodeUi[]>) => {
 		totalCredentialsMissing,
 		totalNodesRequiringSetup,
 		isAllComplete,
+		isInitialTestInProgress,
 		setCredential,
 		unsetCredential,
 	};
