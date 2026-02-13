@@ -144,7 +144,12 @@ import { useCollaborationStore } from '@/features/collaboration/collaboration/co
 import { injectStrict } from '@/app/utils/injectStrict';
 import { WorkflowIdKey } from '@/app/constants/injectionKeys';
 
-import { N8nCallout, N8nCanvasThinkingPill, N8nCanvasCollaborationPill } from '@n8n/design-system';
+import {
+	N8nCallout,
+	N8nCanvasThinkingPill,
+	N8nCanvasCollaborationPill,
+	N8nButton,
+} from '@n8n/design-system';
 
 defineOptions({
 	name: 'NodeView',
@@ -312,6 +317,10 @@ const isCanvasReadOnly = computed(() => {
 		editableWorkflow.value.isArchived ||
 		builderStore.streaming
 	);
+});
+
+const isWriterAnotherTab = computed(() => {
+	return collaborationStore.isCurrentUserWriter && !collaborationStore.isCurrentTabWriter;
 });
 
 const showFallbackNodes = computed(() => triggerNodes.value.length === 0);
@@ -1472,6 +1481,10 @@ function checkIfEditingIsAllowed(): boolean {
 	return true;
 }
 
+function onAcquireEditingClick() {
+	collaborationStore.requestWriteAccessForce();
+}
+
 function checkIfRouteIsAllowed() {
 	if (
 		isReadOnlyEnvironment.value &&
@@ -1996,9 +2009,29 @@ onBeforeUnmount(() => {
 				{{ i18n.baseText('readOnlyEnv.cantEditOrRun') }}
 			</N8nCallout>
 
+			<N8nCallout
+				v-if="collaborationStore.shouldBeReadOnly && collaborationStore.isCurrentUserWriter"
+				theme="info"
+				icon="lock"
+				:class="$style.readOnlyEnvironmentNotification"
+			>
+				<template #default>
+					<span>{{ i18n.baseText('collaboration.anotherTabIsEditing') }}</span>
+					<N8nButton
+						size="small"
+						type="secondary"
+						style="margin-left: var(--spacing--xs); cursor: pointer"
+						@click="onAcquireEditingClick"
+					>
+						{{ i18n.baseText('collaboration.acquireEditing') }}
+					</N8nButton>
+				</template>
+			</N8nCallout>
+
 			<N8nCanvasCollaborationPill
-				v-if="collaborationStore.currentWriter && !collaborationStore.isCurrentUserWriter"
+				v-if="collaborationStore.currentWriter && !collaborationStore.isCurrentTabWriter"
 				:first-name="collaborationStore.currentWriter.user.firstName"
+				:is-another-tab="isWriterAnotherTab"
 				:last-name="collaborationStore.currentWriter.user.lastName"
 				:class="$style.canvasCenterPill"
 			/>
