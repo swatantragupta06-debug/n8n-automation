@@ -20,7 +20,16 @@ import {
 import { MAX_AI_BUILDER_PROMPT_LENGTH, MAX_MULTI_AGENT_STREAM_ITERATIONS } from '@/constants';
 
 import { parsePlanDecision } from './agents/planner.agent';
+import { TriageAgent } from './agents/triage.agent';
+import type { TriageAgentOutcome } from './agents/triage.agent';
+import type { AssistantHandler } from './assistant';
 import { CodeWorkflowBuilder } from './code-builder';
+import {
+	type CodeBuilderSession,
+	loadCodeBuilderSession,
+	saveCodeBuilderSession,
+	generateCodeBuilderThreadId,
+} from './code-builder/utils/code-builder-session';
 import { ValidationError } from './errors';
 import { createMultiAgentWorkflowWithSubgraphs } from './multi-agent-workflow-subgraphs';
 import { SessionManagerService } from './session-manager.service';
@@ -83,6 +92,8 @@ export interface WorkflowBuilderAgentConfig {
 	resourceLocatorCallback?: ResourceLocatorCallback;
 	/** Callback for emitting telemetry events */
 	onTelemetryEvent?: (event: string, properties: ITelemetryTrackProperties) => void;
+	/** Assistant handler for routing help/debug queries via the SDK (code builder only) */
+	assistantHandler?: AssistantHandler;
 }
 
 export interface ExpressionValue {
@@ -100,6 +111,8 @@ export interface BuilderFeatureFlags {
 	planMode?: boolean;
 	/** Enable introspection tool for diagnostic data collection. Disabled by default. */
 	enableIntrospection?: boolean;
+	/** Enable merged ask/build triage routing (075_merge_ask_build). */
+	mergeAskBuild?: boolean;
 }
 
 export interface ChatPayload {
@@ -146,6 +159,7 @@ export class WorkflowBuilderAgent {
 	private nodeDefinitionDirs?: string[];
 	private resourceLocatorCallback?: ResourceLocatorCallback;
 	private onTelemetryEvent?: (event: string, properties: ITelemetryTrackProperties) => void;
+	private assistantHandler?: AssistantHandler;
 	/** Feature flags stored from the first chat call to ensure consistency across a session */
 	private sessionFeatureFlags?: BuilderFeatureFlags;
 
@@ -161,6 +175,7 @@ export class WorkflowBuilderAgent {
 		this.nodeDefinitionDirs = config.nodeDefinitionDirs;
 		this.resourceLocatorCallback = config.resourceLocatorCallback;
 		this.onTelemetryEvent = config.onTelemetryEvent;
+		this.assistantHandler = config.assistantHandler;
 	}
 
 	/**
@@ -248,9 +263,8 @@ export class WorkflowBuilderAgent {
 				return;
 			}
 
-			// Normal code builder flow (no plan mode)
-			this.logger?.debug('Routing to CodeWorkflowBuilder', { userId });
-			yield* this.runCodeWorkflowBuilder(payload, userId, abortSignal);
+			this.logger?.debug('Routing through triage agent', { userId });
+			yield* this.runTriageAgent(payload, userId, abortSignal);
 			return;
 		}
 
@@ -282,6 +296,106 @@ export class WorkflowBuilderAgent {
 		});
 
 		yield* codeWorkflowBuilder.chat(payload, userId ?? 'unknown', abortSignal);
+	}
+
+	private async *runTriageAgent(
+		payload: ChatPayload,
+		userId: string | undefined,
+		abortSignal: AbortSignal | undefined,
+	) {
+		if (!this.assistantHandler) {
+			yield* this.runCodeWorkflowBuilder(payload, userId, abortSignal);
+			return;
+		}
+
+		const workflowId = payload.workflowContext?.currentWorkflow?.id;
+		const resolvedUserId = userId ?? 'unknown';
+		let session: CodeBuilderSession | undefined;
+		let threadId: string | undefined;
+
+		if (workflowId) {
+			threadId = generateCodeBuilderThreadId(workflowId, resolvedUserId);
+			session = await loadCodeBuilderSession(this.checkpointer, threadId);
+		}
+
+		const triageAgent = new TriageAgent({
+			llm: this.stageLLMs.builder,
+			assistantHandler: this.assistantHandler,
+			buildWorkflow: (p, u, s) => this.runCodeWorkflowBuilder(p, u, s),
+			logger: this.logger,
+		});
+
+		// Only reuse the SDK session if the most recent interaction was an
+		// assistant exchange. If build requests or plans happened in between,
+		// the SDK's internal conversation context is stale and would confuse
+		// the assistant (e.g. "Did this answer solve your question?" from an
+		// unrelated earlier exchange).
+		const lastEntry = session?.conversationEntries?.at(-1);
+		const sdkSessionId =
+			lastEntry?.type === 'assistant-exchange' ? session?.sdkSessionId : undefined;
+
+		const gen = triageAgent.run({
+			payload,
+			userId: resolvedUserId,
+			abortSignal,
+			sdkSessionId,
+			conversationHistory: session?.conversationEntries,
+		});
+
+		const { outcome, collectedText } = yield* this.drainTriageGenerator(gen);
+
+		if (session && threadId) {
+			await this.saveTriageOutcome(session, threadId, payload.message, outcome, collectedText);
+		}
+	}
+
+	/**
+	 * Drain the triage generator, yielding each chunk and collecting text along the way.
+	 */
+	private async *drainTriageGenerator(gen: ReturnType<TriageAgent['run']>) {
+		const collectedText: string[] = [];
+		let iterResult = await gen.next();
+		while (!iterResult.done) {
+			yield iterResult.value;
+			for (const msg of iterResult.value.messages ?? []) {
+				if (msg.type === 'message' && 'text' in msg) {
+					collectedText.push(msg.text);
+				}
+			}
+			iterResult = await gen.next();
+		}
+		return { outcome: iterResult.value, collectedText };
+	}
+
+	/**
+	 * Persist triage outcome to the code builder session.
+	 */
+	private async saveTriageOutcome(
+		session: CodeBuilderSession,
+		threadId: string,
+		userMessage: string,
+		outcome: TriageAgentOutcome,
+		collectedText: string[],
+	) {
+		if (outcome.buildExecuted) {
+			// SessionChatHandler saves — no action needed
+			return;
+		}
+		if (outcome.assistantSummary) {
+			session.conversationEntries.push({
+				type: 'assistant-exchange',
+				userQuery: userMessage,
+				assistantSummary: outcome.assistantSummary,
+			});
+			session.sdkSessionId = outcome.sdkSessionId;
+		} else {
+			session.conversationEntries.push({
+				type: 'plan',
+				userQuery: userMessage,
+				plan: collectedText.join('\n'),
+			});
+		}
+		await saveCodeBuilderSession(this.checkpointer, threadId, session);
 	}
 
 	private async *runMultiAgentSystem(
