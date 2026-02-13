@@ -1,78 +1,31 @@
-import {
-	NodeConnectionTypes,
-	type IDataObject,
-	type INodeType,
-	type INodeTypeDescription,
-	type ISupplyDataFunctions,
-	type SupplyData,
-} from 'n8n-workflow';
+import { type IDataObject, type ISupplyDataFunctions } from 'n8n-workflow';
 import type Stream from 'node:stream';
 import { Readable } from 'node:stream';
 
-import { supplyModel } from 'src/suppliers/supplyModel';
+import { createChatModelNode } from 'src/creators/create-chat-model-node';
 import type { ProviderTool } from 'src/types/tool';
 
 import { OpenAIChatModel } from '../../models/openai';
 import { formatBuiltInTools } from '../common';
-import { openAiProperties } from '../properties';
+import { description } from './decription';
 
 export type ModelOptions = {
 	temperature?: number;
 };
 
-export class LmChatOpenAiCustom implements INodeType {
-	description: INodeTypeDescription = {
+export class LmChatOpenAiCustom extends createChatModelNode({
+	description: {
+		...description,
 		displayName: 'OpenAI Custom',
-
 		name: 'lmChatOpenAiCustom',
-		icon: 'fa:robot',
-		group: ['transform'],
-		version: [1],
-		description: 'For advanced usage with an AI chain',
-		defaults: {
-			name: 'Custom OpenAI',
-		},
-		codex: {
-			categories: ['assistant'],
-			subcategories: {
-				AI: ['Language Models', 'Root Nodes'],
-				// eslint-disable-next-line @typescript-eslint/naming-convention
-				'Language Models': ['Chat Models (Recommended)'],
-			},
-			resources: {
-				primaryDocumentation: [
-					{
-						url: 'https://docs.n8n.io/integrations/builtin/cluster-nodes/sub-nodes/n8n-nodes-langchain.lmchatopenai/',
-					},
-				],
-			},
-		},
-
-		inputs: [],
-
-		outputs: [NodeConnectionTypes.AiLanguageModel],
-		outputNames: ['Model'],
-		credentials: [
-			{
-				name: 'openAiApi',
-				required: true,
-			},
-		],
-		requestDefaults: {
-			ignoreHttpStatusErrors: true,
-			baseURL:
-				'={{ $credentials?.url?.split("/").slice(0,-1).join("/") || "https://api.openai.com" }}',
-		},
-		properties: openAiProperties,
-	};
-
-	async supplyData(this: ISupplyDataFunctions, itemIndex: number): Promise<SupplyData> {
-		const credentials = await this.getCredentials('openAiApi');
-		const modelName = this.getNodeParameter('model', itemIndex) as string;
-		const options = this.getNodeParameter('options', itemIndex, {}) as ModelOptions;
+	},
+	getModel: async (context: ISupplyDataFunctions, itemIndex: number) => {
+		const credentials = await context.getCredentials('openAiApi');
+		const modelName = context.getNodeParameter('model', itemIndex) as string;
+		const options = context.getNodeParameter('options', itemIndex, {}) as ModelOptions;
 		const providerTools: ProviderTool[] = [];
 		const builtInToolsParams = formatBuiltInTools(
-			this.getNodeParameter('builtInTools', itemIndex, {}) as IDataObject,
+			context.getNodeParameter('builtInTools', itemIndex, {}) as IDataObject,
 		);
 		if (builtInToolsParams.length) {
 			providerTools.push(...builtInToolsParams);
@@ -82,8 +35,8 @@ export class LmChatOpenAiCustom implements INodeType {
 			modelName,
 			{
 				httpRequest: async (method, url, body, headers) => {
-					const response = await this.helpers.httpRequestWithAuthentication.call(
-						this,
+					const response = await context.helpers.httpRequestWithAuthentication.call(
+						context,
 						'openAiApi',
 						{
 							url,
@@ -97,8 +50,8 @@ export class LmChatOpenAiCustom implements INodeType {
 					};
 				},
 				openStream: async (method, url, body, headers) => {
-					const response = (await this.helpers.httpRequestWithAuthentication.call(
-						this,
+					const response = (await context.helpers.httpRequestWithAuthentication.call(
+						context,
 						'openAiApi',
 						{
 							method,
@@ -120,7 +73,6 @@ export class LmChatOpenAiCustom implements INodeType {
 				temperature: options.temperature,
 			},
 		);
-
-		return supplyModel(this, model);
-	}
-}
+		return model;
+	},
+}) {}
