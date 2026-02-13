@@ -420,7 +420,7 @@ describe('WorkflowBuilderAgent', () => {
 			expect(MockedCodeWorkflowBuilder).not.toHaveBeenCalled();
 		});
 
-		it('should route to CodeWorkflowBuilder without plan when codeBuilder enabled but no planMode', async () => {
+		it('should fall back to CodeWorkflowBuilder when no assistantHandler provided', async () => {
 			const payload: ChatPayload = {
 				id: '123',
 				message: 'Create a simple workflow',

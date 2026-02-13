@@ -20,6 +20,7 @@ import {
 import { MAX_AI_BUILDER_PROMPT_LENGTH, MAX_MULTI_AGENT_STREAM_ITERATIONS } from '@/constants';
 
 import { parsePlanDecision } from './agents/planner.agent';
+import type { AssistantHandler } from './assistant';
 import { CodeWorkflowBuilder } from './code-builder';
 import { ValidationError } from './errors';
 import { createMultiAgentWorkflowWithSubgraphs } from './multi-agent-workflow-subgraphs';
@@ -83,6 +84,8 @@ export interface WorkflowBuilderAgentConfig {
 	resourceLocatorCallback?: ResourceLocatorCallback;
 	/** Callback for emitting telemetry events */
 	onTelemetryEvent?: (event: string, properties: ITelemetryTrackProperties) => void;
+	/** Assistant handler for routing help/debug queries via the SDK (code builder only) */
+	assistantHandler?: AssistantHandler;
 }
 
 export interface ExpressionValue {
@@ -146,6 +149,7 @@ export class WorkflowBuilderAgent {
 	private nodeDefinitionDirs?: string[];
 	private resourceLocatorCallback?: ResourceLocatorCallback;
 	private onTelemetryEvent?: (event: string, properties: ITelemetryTrackProperties) => void;
+	private assistantHandler?: AssistantHandler;
 	/** Feature flags stored from the first chat call to ensure consistency across a session */
 	private sessionFeatureFlags?: BuilderFeatureFlags;
 
@@ -161,6 +165,7 @@ export class WorkflowBuilderAgent {
 		this.nodeDefinitionDirs = config.nodeDefinitionDirs;
 		this.resourceLocatorCallback = config.resourceLocatorCallback;
 		this.onTelemetryEvent = config.onTelemetryEvent;
+		this.assistantHandler = config.assistantHandler;
 	}
 
 	/**
@@ -177,6 +182,7 @@ export class WorkflowBuilderAgent {
 			featureFlags,
 			onGenerationSuccess: this.onGenerationSuccess,
 			resourceLocatorCallback: this.resourceLocatorCallback,
+			assistantHandler: this.assistantHandler,
 		});
 	}
 
@@ -248,8 +254,7 @@ export class WorkflowBuilderAgent {
 				return;
 			}
 
-			// Normal code builder flow (no plan mode)
-			this.logger?.debug('Routing to CodeWorkflowBuilder', { userId });
+			this.logger?.debug('Routing to code workflow builder', { userId });
 			yield* this.runCodeWorkflowBuilder(payload, userId, abortSignal);
 			return;
 		}
@@ -337,6 +342,7 @@ export class WorkflowBuilderAgent {
 		const threadConfig: RunnableConfig = {
 			configurable: {
 				thread_id: threadId,
+				userId,
 			},
 		};
 
